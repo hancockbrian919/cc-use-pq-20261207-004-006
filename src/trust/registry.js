@@ -1,4 +1,4 @@
-import { parsePublicKey, verifyEnvelope } from '../protocol/envelope.js';
+import { parsePublicKey, verifyEnvelope, protocolVersionOf, PROTOCOL_VERSIONS } from '../protocol/envelope.js';
 import { digest } from '../protocol/canonical.js';
 import {
   fields, identifier, integer, finite, timestamp, list, text, lookup, clone, requireCondition,
@@ -14,24 +14,41 @@ function normalizedMetric(input) {
   return clone(input);
 }
 
+function metricMap(input, name) {
+  list(input, name, 1, 200);
+  const metrics = {};
+  for (const metric of input.map(normalizedMetric)) {
+    requireCondition(!Object.hasOwn(metrics, metric.metric), 'INVALID_INPUT', 'duplicate metric rule');
+    metrics[metric.metric] = metric;
+  }
+  return metrics;
+}
+
+// The v1 policy is derived from the classic rule fields so pre-upgrade sites
+// keep accepting the original protocol under its original metric catalogue.
+function v1PolicyFrom(rulesInput) {
+  return {
+    version: 1,
+    enabled: true,
+    enabledAt: undefined,
+    metrics: metricMap(rulesInput.metrics, 'metrics'),
+  };
+}
+
 function siteRules(input) {
   fields(input, ['maxAgeMs', 'maxFutureMs', 'maxGap', 'maxPending', 'metrics'], [], 'site rules');
   integer(input.maxAgeMs, 'maxAgeMs', 1, 30 * 24 * 3600 * 1000);
   integer(input.maxFutureMs, 'maxFutureMs', 0, 3600 * 1000);
   integer(input.maxGap, 'maxGap', 1, 10_000);
   integer(input.maxPending, 'maxPending', 1, 10_000);
-  list(input.metrics, 'metrics', 1, 200);
-  const metrics = {};
-  for (const metric of input.metrics.map(normalizedMetric)) {
-    requireCondition(!Object.hasOwn(metrics, metric.metric), 'INVALID_INPUT', 'duplicate metric rule');
-    metrics[metric.metric] = metric;
-  }
+  const policy = v1PolicyFrom(input);
   return {
     maxAgeMs: input.maxAgeMs,
     maxFutureMs: input.maxFutureMs,
     maxGap: input.maxGap,
     maxPending: input.maxPending,
-    metrics,
+    metrics: policy.metrics,
+    protocols: { 1: policy },
   };
 }
 
@@ -46,6 +63,7 @@ export class TrustRegistry {
     text(input.label, 'label');
     requireCondition(!Object.hasOwn(this.state.sites, id), 'CONFLICT', 'site already exists');
     const rules = siteRules(input.rules);
+    rules.protocols[1].enabledAt = now;
     const site = {
       id,
       label: input.label,
@@ -65,7 +83,37 @@ export class TrustRegistry {
     integer(input.expectedRevision, 'expectedRevision', 1);
     requireCondition(site.revision === input.expectedRevision, 'CONFLICT', 'site revision changed');
     requireCondition(site.active, 'CONFLICT', 'site is disabled');
-    site.rules = siteRules(input.rules);
+    const refreshed = siteRules(input.rules);
+    // Classic rule updates keep the original v1 activation moment; later
+    // protocol generations are managed through enableSiteProtocol.
+    refreshed.protocols[1].enabledAt = site.rules.protocols[1].enabledAt;
+    for (const version of PROTOCOL_VERSIONS.filter((value) => value > 1)) {
+      if (site.rules.protocols[version]) {
+        refreshed.protocols[version] = site.rules.protocols[version];
+      }
+    }
+    site.rules = refreshed;
+    site.revision++;
+    site.changedAt = now;
+    return clone(site);
+  }
+
+  enableSiteProtocol(input, now) {
+    fields(input, ['id', 'expectedRevision', 'version', 'metrics']);
+    const site = lookup(this.state.sites, identifier(input.id, 'site'), 'site');
+    integer(input.expectedRevision, 'expectedRevision', 1);
+    requireCondition(site.revision === input.expectedRevision, 'CONFLICT', 'site revision changed');
+    requireCondition(site.active, 'CONFLICT', 'site is disabled');
+    integer(input.version, 'protocol version', 2, 99);
+    requireCondition(PROTOCOL_VERSIONS.includes(input.version), 'INVALID_INPUT', 'unsupported protocol version');
+    const existing = site.rules.protocols[input.version];
+    const policy = {
+      version: input.version,
+      enabled: true,
+      enabledAt: existing?.enabledAt ?? now,
+      metrics: metricMap(input.metrics, 'metrics'),
+    };
+    site.rules.protocols[input.version] = policy;
     site.revision++;
     site.changedAt = now;
     return clone(site);
@@ -151,6 +199,23 @@ export class TrustRegistry {
     if (device.revokedAt !== null) {
       return { allowed: false, reason: 'DEVICE_REVOKED', evidence };
     }
+    const version = protocolVersionOf(body.protocol);
+    const policy = site.rules.protocols[version];
+    if (!policy || !policy.enabled) {
+      return { allowed: false, reason: 'PROTOCOL_NOT_ENABLED', evidence };
+    }
+    // Evidence pins the exact protocol generation and metric policy that
+    // admitted the record, so originals stay verifiable after later revisions.
+    evidence.protocol = body.protocol;
+    evidence.protocolVersion = version;
+    evidence.siteRevision = site.revision;
+    evidence.policy = {
+      maxAgeMs: site.rules.maxAgeMs,
+      maxFutureMs: site.rules.maxFutureMs,
+      maxGap: site.rules.maxGap,
+      maxPending: site.rules.maxPending,
+      protocol: clone(policy),
+    };
     if (body.capturedAt < device.validFrom || body.capturedAt >= device.validUntil || now < device.validFrom || now >= device.validUntil) {
       return { allowed: false, reason: 'KEY_OUT_OF_PERIOD', evidence };
     }
@@ -162,10 +227,10 @@ export class TrustRegistry {
       if (reading.time < device.validFrom || reading.time < now - site.rules.maxAgeMs) {
         return { allowed: false, reason: 'READING_TIME_OUTSIDE_WINDOW', evidence };
       }
-      if (!Object.hasOwn(site.rules.metrics, reading.metric)) {
+      if (!Object.hasOwn(policy.metrics, reading.metric)) {
         return { allowed: false, reason: 'UNKNOWN_METRIC', evidence };
       }
-      const rule = site.rules.metrics[reading.metric];
+      const rule = policy.metrics[reading.metric];
       if (reading.unit !== rule.unit || reading.value < rule.minimum || reading.value > rule.maximum) {
         return { allowed: false, reason: 'METRIC_OUTSIDE_POLICY', evidence };
       }

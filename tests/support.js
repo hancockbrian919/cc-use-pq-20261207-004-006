@@ -3,10 +3,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { TelemetryLedger } from '../src/service.js';
-import { PROTOCOL } from '../src/protocol/envelope.js';
+import { PROTOCOL, protocolVersionOf } from '../src/protocol/envelope.js';
 import { jsonBytes } from '../src/protocol/canonical.js';
 
 export const NOW = 1_800_000_000_000;
+export const V2_METRICS = [
+  { metric: 'thermal_flux', unit: 'kwm2', minimum: 0, maximum: 5000 },
+  { metric: 'oxygen_enrichment', unit: 'percent', minimum: 0, maximum: 60 },
+];
 
 export function keys() {
   const pair = generateKeyPairSync('ed25519');
@@ -46,6 +50,28 @@ export function envelope(device, sequence, options = {}) {
     body,
     signature: sign(null, jsonBytes(body), device.privateKey).toString('base64'),
   };
+}
+
+export function v2Envelope(device, sequence, options = {}) {
+  const time = options.capturedAt ?? NOW - 1000 + sequence;
+  const body = {
+    protocol: 'industrial-telemetry/v2',
+    device: device.id,
+    site: device.site,
+    keyId: device.keyId,
+    sequence,
+    capturedAt: time,
+    readings: [{ time, metric: 'thermal_flux', unit: 'kwm2', value: 1200 }],
+    ...options,
+  };
+  return {
+    body,
+    signature: sign(null, jsonBytes(body), device.privateKey).toString('base64'),
+  };
+}
+
+export function enableV2(ledger, site, expectedRevision, metrics = V2_METRICS) {
+  return ledger.enableSiteProtocol({ id: site, expectedRevision, version: 2, metrics });
 }
 
 export function environment(t) {

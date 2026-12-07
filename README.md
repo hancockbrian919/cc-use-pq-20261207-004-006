@@ -10,7 +10,7 @@
     npm run build
     npm run demo
 
-演示创建临时账本，接收乱序签名消息并补齐序列，处理重复数据；随后隔离一个含在途领取的站点，重启服务并确认剩余授权数据。程序输出接收、释放及交付结果，并检查业务断言。
+演示创建临时账本，接收乱序签名消息并补齐序列，处理重复数据；随后隔离一个含在途领取的站点，重启服务并确认剩余授权数据。协议并行演示展示两代签名消息交替到达、旧版订阅的兼容领取与无值屏蔽描述、同序列跨版本冲突，以及订阅升级后对历史屏蔽记录的补充领取和重启核验。程序输出接收、释放及交付结果，并检查业务断言。
 
 ## 使用接口
 
@@ -33,9 +33,19 @@
 | rules.maxFutureMs | 允许的采集时间向未来偏差 |
 | rules.maxGap | 相对连续水位最多允许缺失的序列数 |
 | rules.maxPending | 单设备最大待补齐记录数，即使达到上限也允许下一缺失序列补齐 |
-| rules.metrics | 不重复的指标定义，包含 metric、unit、minimum、maximum，数值边界含端点 |
+| rules.metrics | 不重复的指标定义，包含 metric、unit、minimum、maximum，数值边界含端点；即站点初始的 v1 协议指标目录 |
 
-更新站点使用 id、expectedRevision 和完整新规则，每次成功更新递增版本。设备登记包含 id、site、keyId、publicKey（Ed25519 DER SPKI 公钥的规范 Base64 表示）、validFrom 和 validUntil（Unix 毫秒）。公钥只属于一台设备。采集时间、读数时间及接收时刻均需满足密钥与站点时窗。登记后设备身份、所属分区及密钥固定。通过 id、reason 撤销设备。设备撤销影响未来接收决定，已接受数据保留原证据。分区隔离使用 id、expectedRevision、reason，阻止该分区后续接收及交付。
+更新站点使用 id、expectedRevision 和完整新规则，每次成功更新递增版本。v1 规则更新只替换窗口与 v1 指标目录，已启用的后续协议代不受影响。
+
+### 协议版本与兼容范围管理
+
+消息体的 protocol 标识协议代，当前支持 `industrial-telemetry/v1` 与 `industrial-telemetry/v2`，两代信封结构一致但各有独立的指标目录。站点规则在 `rules.protocols` 下按版本保存启用策略：登记站点即启用 v1；管理方通过 `enableSiteProtocol`（参数 id、expectedRevision、version、metrics）为站点启用新版本或更新其指标目录，成功后站点版本递增，未启用版本的已认证来件以 PROTOCOL_NOT_ENABLED 拒收并隔离原件。每代协议独立校验指标是否已知、单位与数值边界；v2 消息不能使用 v1 指标，反之亦然。
+
+设备登记包含 id、site、keyId、publicKey（Ed25519 DER SPKI 公钥的规范 Base64 表示）、validFrom 和 validUntil（Unix 毫秒）。公钥只属于一台设备。采集时间、读数时间及接收时刻均需满足密钥与站点时窗。登记后设备身份、所属分区及密钥固定。通过 id、reason 撤销设备。设备撤销影响未来接收决定，已接受数据保留原证据。分区隔离使用 id、expectedRevision、reason，阻止该分区后续接收及交付。
+
+每条接受记录的 evidence 固定接收时适用的协议标识、协议版本、站点规则版本以及完整策略快照（窗口参数和该代指标目录）。之后站点规则或版本策略变化不会改写历史证据，签名原件与当时策略可随时独立核验。
+
+同一设备序号的身份判定不区分协议代：原件完全相同的重试仍返回同一记录；同序号但摘要不同的已认证来件（包括另一协议代的内容）一律为 SEQUENCE_CONFLICT，原记录保留、冲突原件隔离，预测端不会因协议升级产生两份相同业务测量。
 
 标识包含 1 至 80 个 ASCII 字母、数字、点、下划线和连字符，首位为字母或数字。对象原型及属性保留名不能用作标识。时间为整数 Unix 毫秒，版本从 1 开始。
 
@@ -45,7 +55,7 @@
 
 消息体字段：
 
-- protocol 固定为 industrial-telemetry/v1。
+- protocol 为 `industrial-telemetry/v1` 或 `industrial-telemetry/v2`，标识协议代；未知代次为结构错误。
 - device、site、keyId 为登记的设备、分区和密钥标识。
 - sequence 为单设备从 1 开始的正整数。
 - capturedAt 为此批次最终采集时间。
@@ -61,13 +71,15 @@
 
 ### 订阅与领取
 
-订阅登记参数为 id、label、非空 sites 数组。初始游标为 0，可读取授权的已释放历史完整记录。收紧分区范围使用 id、expectedRevision、sites；扩展范围需要登记独立订阅以避免新增分区的历史数据被跳过。停用订阅使用 id、expectedRevision、reason。
+订阅登记参数为 id、label、非空 sites 数组，以及声明解析能力的 versions（协议版本号数组，缺省 `[1]`）和 metrics（可使用指标标识数组，缺省为各授权站点 v1 目录的并集）。初始游标为 0，可读取授权的已释放历史完整记录。收紧分区范围使用 id、expectedRevision、sites；扩展范围需要登记独立订阅以避免新增分区的历史数据被跳过。变更协议或指标能力使用 changeCapability（id、expectedRevision、可选 versions、metrics），同样递增版本并取消在途领取。停用订阅使用 id、expectedRevision、reason。
 
-`lease` 参数为 id、maximum（1 至 1000 条）、ttlMs（1 至 3600000 毫秒）。有未过期领取时返回原领取，否则按发布索引升序选择授权范围内、已确认游标之后的记录。payload 包含每条签名原件及接收证据。空结果包含当前游标。领取清单包含不可变的记录标识、设备、序号、摘要、分区、发布索引。确认使用 id、leaseId、manifest，整份领取一次确认，推进游标并返回持久化回执，重复确认同一已确认领取得到原回执。订阅处理应能应对领取超时或主动放弃造成的未确认数据重发。
+`lease` 参数为 id、maximum（1 至 1000 条）、ttlMs（1 至 3600000 毫秒）。有未过期领取时返回原领取，否则按发布索引升序扫描授权范围内、已确认游标之后的记录，最多检查 maximum 条。记录只有在协议版本属于订阅 versions 且全部读数指标属于订阅 metrics 时才进入 items，payload 中始终是未经改动的设备签名原件及接收证据；准入条件不满足的记录进入 skipped 描述符，只含记录标识、设备、序号、摘要、发布索引、协议版本和屏蔽原因（PROTOCOL_VERSION_NOT_GRANTED 或 METRIC_NOT_GRANTED，后者附未授权指标名）。描述符不含任何读数或数值，兼容信息不会泄漏未授权指标值。仅含屏蔽记录的领取也可确认，使游标越过订阅永远无法理解的数据。空结果包含当前游标。领取清单包含不可变的记录标识、设备、序号、摘要、分区、发布索引以及 items 的 manifest 和 skipped 的独立 skippedManifest。确认使用 id、leaseId、manifest，整份领取一次确认，推进游标并返回持久化回执，重复确认同一已确认领取得到原回执。回执记录当时的 scope 快照、received 与 skipped 数量。订阅处理应能应对领取超时或主动放弃造成的未确认数据重发。
 
-分区隔离使包含该分区数据的在途领取取消；收紧订阅范围也取消原领取。此时游标不变，剩余授权数据可重新领取。已停用订阅不能新领数据，先前确认历史仍可查。领取、确认、放弃时检查超时。已过期领取不能确认，下一次成功领取或放弃时记录取消。
+订阅升级（changeCapability）前已确认的主回执保持不变、永不重算。升级后可调用 supplement（参数同 lease）取得此前已越过游标、按新能力现已可读且尚未确认的记录：补充领取标记 kind=supplementary，携带 baselineCursor 且不移动主游标，其回执标记 kind=supplementary；每条补充记录在 origins 中指向当初把它列入 skipped 的原领取，归属可追溯。已确认部分不会被悄悄算作新数据，重复补充确认返回原回执，全部补齐后 supplement 返回空。
 
-通过 backlog 查询按有效分区计数的待领取记录；history 查询领取元数据和历史确认；subscription 查询当前授权范围和游标。
+分区隔离使包含该分区数据的在途领取取消；收紧订阅范围或变更能力也取消原领取。此时游标不变，剩余授权数据可重新领取。已停用订阅不能新领数据，先前确认历史仍可查。领取、确认、放弃时检查超时。已过期领取不能确认，下一次成功领取或放弃时记录取消。
+
+通过 backlog 查询按有效分区计数的待领取记录，并区分 available（当前能力可领取）、blocked（版本或指标不在能力内）与 supplementAvailable（升级后可通过 supplement 补领的历史记录）；history 查询领取元数据和历史确认；subscription 查询当前授权范围、能力声明和游标。
 
 ## 持久化和运行边界
 

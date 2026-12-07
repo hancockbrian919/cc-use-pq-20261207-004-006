@@ -34,6 +34,10 @@ export class TelemetryLedger {
     return this.change('update-site', input, ({ registry }, now) => registry.updateSite(input, now));
   }
 
+  enableSiteProtocol(input) {
+    return this.change('enable-site-protocol', input, ({ registry }, now) => registry.enableSiteProtocol(input, now));
+  }
+
   registerDevice(input) {
     return this.change('register-device', input, ({ registry }, now) => registry.registerDevice(input, now));
   }
@@ -72,12 +76,20 @@ export class TelemetryLedger {
     return this.change('change-scope', input, ({ subscriptions }, now) => subscriptions.changeScope(input, now));
   }
 
+  changeCapability(input) {
+    return this.change('change-capability', input, ({ subscriptions }, now) => subscriptions.changeCapability(input, now));
+  }
+
   deactivateSubscription(input) {
     return this.change('deactivate-subscription', input, ({ subscriptions }, now) => subscriptions.deactivate(input, now));
   }
 
   lease(input) {
     return this.change('lease', input, ({ subscriptions }, now) => subscriptions.lease(input, now));
+  }
+
+  supplement(input) {
+    return this.change('supplement', input, ({ subscriptions }, now) => subscriptions.supplement(input, now));
   }
 
   ack(input) {
@@ -140,12 +152,16 @@ export class TelemetryLedger {
         id: site.id,
         active: site.active,
         revision: site.revision,
+        protocols: Object.values(site.rules.protocols)
+          .map((policy) => ({ version: policy.version, enabled: policy.enabled, metrics: Object.keys(policy.metrics).sort() })),
       })),
       subscriptions: subscriptions.list().map((subscription) => ({
         id: subscription.id,
         active: subscription.active,
         revision: subscription.revision,
         cursor: subscription.cursor,
+        versions: subscription.versions,
+        metrics: subscription.metrics,
         activeLease: subscription.activeLease,
       })),
       audit: {

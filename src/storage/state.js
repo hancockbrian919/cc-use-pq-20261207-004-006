@@ -55,6 +55,13 @@ function verifyAudit(state) {
 function verifyTrust(state) {
   for (const [id, site] of Object.entries(state.sites)) {
     integrity(site.id === id && Number.isSafeInteger(site.revision), 'site identity mismatch');
+    const policies = site.rules?.protocols;
+    integrity(policies && policies[1]?.enabled === true && digest(policies[1].metrics) === digest(site.rules.metrics),
+      'site v1 protocol policy mismatch');
+    for (const policy of Object.values(policies)) {
+      integrity(policy.enabled === true && Number.isSafeInteger(policy.version)
+        && policy.metrics && Object.keys(policy.metrics).length > 0, 'site protocol policy mismatch');
+    }
   }
   for (const [id, device] of Object.entries(state.devices)) {
     integrity(device.id === id && Object.hasOwn(state.sites, device.site), 'device identity mismatch');
@@ -80,6 +87,12 @@ function verifyInbox(state) {
       integrity(record.device === id && record.site === state.devices[id].site, 'record ownership mismatch');
       integrity(stream.records[record.sequence] === record, 'record sequence mismatch');
       integrity(record.digest === digest(record.envelope), 'record digest mismatch');
+      const envelopeVersion = /^industrial-telemetry\/v(\d+)$/u.exec(record.envelope.body.protocol)?.[1];
+      integrity(envelopeVersion !== undefined
+        && record.evidence.protocolVersion === Number(envelopeVersion)
+        && record.evidence.protocol === record.envelope.body.protocol
+        && record.evidence.policy?.protocol?.version === record.evidence.protocolVersion,
+      'record protocol evidence mismatch');
       integrity(previousCapture === null || previousCapture <= record.capturedAt, 'capture order mismatch');
       previousCapture = record.capturedAt;
       if (record.status === 'released') {
@@ -128,27 +141,48 @@ function verifyDelivery(state) {
   for (const [key, subscription] of Object.entries(state.subscriptions)) {
     integrity(subscription.id === key && subscription.sites.every((id) => Object.hasOwn(state.sites, id)),
       'subscription identity mismatch');
+    integrity(Array.isArray(subscription.versions) && subscription.versions.length > 0
+      && Array.isArray(subscription.metrics) && subscription.metrics.length > 0
+      && Array.isArray(subscription.acknowledgedRecords), 'subscription capability mismatch');
     let cursor = 0;
     for (const receipt of subscription.receipts) {
       const lease = state.leases[receipt.leaseId];
       integrity(lease?.status === 'acknowledged' && lease.subscription === subscription.id
         && digest(lease.receipt) === digest(receipt), 'receipt lease mismatch');
-      integrity(receipt.previousCursor === cursor && receipt.cursor > cursor, 'receipt cursor mismatch');
-      cursor = receipt.cursor;
+      if (receipt.kind === 'primary') {
+        integrity(receipt.previousCursor === cursor && receipt.cursor > cursor, 'receipt cursor mismatch');
+        cursor = receipt.cursor;
+      } else {
+        integrity(receipt.kind === 'supplementary' && receipt.cursor === cursor
+          && receipt.baselineCursor === cursor, 'supplementary receipt must not move cursor');
+      }
     }
     integrity(subscription.cursor === cursor && cursor <= state.released.length, 'subscription cursor mismatch');
+    const acknowledged = new Set();
+    for (const recordId of subscription.acknowledgedRecords) {
+      integrity(!acknowledged.has(recordId), 'duplicate acknowledged record');
+      acknowledged.add(recordId);
+    }
     if (subscription.activeLease !== null) {
       const lease = state.leases[subscription.activeLease];
       integrity(subscription.active && lease?.subscription === key && lease.status === 'active'
-        && lease.from === cursor && lease.revision === subscription.revision, 'active lease mismatch');
+        && lease.revision === subscription.revision, 'active lease mismatch');
+      if (lease.kind === 'primary') {
+        integrity(lease.from === cursor, 'active primary lease boundary mismatch');
+      } else {
+        integrity(lease.kind === 'supplementary' && lease.baselineCursor === cursor,
+          'active supplementary lease boundary mismatch');
+      }
     }
   }
   for (const [key, lease] of Object.entries(state.leases)) {
     const subscription = state.subscriptions[lease.subscription];
     integrity(lease.id === key && subscription, 'lease identity mismatch');
-    integrity(lease.through > lease.from && lease.items.length > 0 && lease.manifest === digest(lease.items),
-      'lease manifest mismatch');
-    let previous = lease.from;
+    integrity(lease.manifest === digest(lease.items)
+      && lease.skippedManifest === digest(lease.skipped ?? []), 'lease manifest mismatch');
+    integrity(lease.scope && Array.isArray(lease.scope.sites)
+      && Array.isArray(lease.scope.versions) && Array.isArray(lease.scope.metrics), 'lease scope mismatch');
+    let previous = lease.kind === 'supplementary' ? 0 : lease.from;
     for (const item of lease.items) {
       const record = state.streams[item.device]?.records[item.sequence];
       integrity(record && record.id === item.recordId && record.site === item.site
@@ -156,8 +190,61 @@ function verifyDelivery(state) {
         && record.status === 'released', 'lease record mismatch');
       integrity(item.releaseIndex > previous, 'lease order mismatch');
       previous = item.releaseIndex;
+      if (lease.kind === 'supplementary') {
+        integrity(item.releaseIndex <= lease.baselineCursor, 'supplementary record outside history');
+        integrity(lease.scope.versions.includes(record.evidence.protocolVersion)
+          && record.envelope.body.readings.every((reading) => lease.scope.metrics.includes(reading.metric)),
+        'supplementary item outside declared scope');
+      } else {
+        integrity(item.releaseIndex <= lease.through, 'primary item outside lease boundary');
+        integrity(lease.scope.versions.includes(record.evidence.protocolVersion)
+          && record.envelope.body.readings.every((reading) => lease.scope.metrics.includes(reading.metric)),
+        'delivered item outside declared scope');
+      }
     }
-    integrity(previous === lease.through, 'lease boundary mismatch');
+    if (lease.kind === 'primary') {
+      integrity(lease.through > lease.from && (lease.items.length > 0 || (lease.skipped?.length ?? 0) > 0),
+        'primary lease boundary mismatch');
+      const examined = [...lease.items, ...(lease.skipped ?? [])]
+        .map((entry) => entry.releaseIndex).sort((a, b) => a - b);
+      integrity(new Set(examined).size === examined.length, 'lease examines a record twice');
+      integrity(examined.at(-1) === lease.through
+        && examined.every((index) => index > lease.from && index <= lease.through),
+        'lease boundary mismatch');
+      for (const skip of lease.skipped ?? []) {
+        const record = state.streams[skip.device]?.records[skip.sequence];
+        integrity(record && record.id === skip.recordId && record.digest === skip.digest
+          && record.releaseIndex === skip.releaseIndex, 'skipped record mismatch');
+        const versionBlocked = !lease.scope.versions.includes(record.evidence.protocolVersion);
+        const metricBlocked = record.envelope.body.readings
+          .some((reading) => !lease.scope.metrics.includes(reading.metric));
+        integrity(versionBlocked || metricBlocked, 'skipped record is actually deliverable');
+        if (versionBlocked) {
+          integrity(skip.reason.code === 'PROTOCOL_VERSION_NOT_GRANTED'
+            && skip.reason.protocolVersion === record.evidence.protocolVersion, 'skip reason mismatch');
+        } else {
+          integrity(skip.reason.code === 'METRIC_NOT_GRANTED'
+            && skip.reason.blockedMetrics.every((metric) => !lease.scope.metrics.includes(metric)),
+          'skip reason mismatch');
+        }
+      }
+    } else {
+      integrity(lease.kind === 'supplementary', 'unknown lease kind');
+      integrity(lease.items.length > 0 && (lease.skipped?.length ?? 0) === 0
+        && Number.isSafeInteger(lease.baselineCursor), 'supplementary lease mismatch');
+      if (lease.status === 'active') {
+        integrity(lease.baselineCursor === subscription.cursor, 'supplementary lease baseline drifted');
+      } else if (lease.status === 'acknowledged') {
+        integrity(lease.receipt?.baselineCursor === lease.baselineCursor
+          && lease.receipt.cursor === lease.baselineCursor, 'supplementary receipt baseline mismatch');
+      }
+      for (const [recordId, origin] of Object.entries(lease.origins ?? {})) {
+        const originLease = state.leases[origin];
+        integrity(originLease && originLease.subscription === lease.subscription
+          && originLease.skipped?.some((skip) => String(skip.recordId) === String(recordId)),
+        'supplementary origin mismatch');
+      }
+    }
     if (lease.status === 'active') {
       integrity(subscription.activeLease === key, 'active lease is unreferenced');
     } else if (lease.status === 'acknowledged') {

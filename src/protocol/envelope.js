@@ -5,8 +5,21 @@ import {
 } from './validation.js';
 
 export const PROTOCOL = 'industrial-telemetry/v1';
+export const PROTOCOL_VERSIONS = [1, 2];
 export const MAX_ENVELOPE_BYTES = 512 * 1024;
 export const MAX_READINGS = 500;
+
+export function protocolVersionOf(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const match = /^industrial-telemetry\/v(\d+)$/u.exec(value);
+  if (!match) {
+    return null;
+  }
+  const version = Number(match[1]);
+  return PROTOCOL_VERSIONS.includes(version) ? version : null;
+}
 
 export function parsePublicKey(value) {
   text(value, 'publicKey', 4096);
@@ -40,7 +53,7 @@ export function validateReading(value, index, previous) {
 
 export function validateBody(body) {
   fields(body, ['protocol', 'device', 'site', 'keyId', 'sequence', 'capturedAt', 'readings'], [], 'envelope body');
-  requireCondition(body.protocol === PROTOCOL, 'INVALID_INPUT', 'unsupported telemetry protocol');
+  requireCondition(protocolVersionOf(body.protocol) !== null, 'INVALID_INPUT', 'unsupported telemetry protocol');
   identifier(body.device, 'device');
   identifier(body.site, 'site');
   identifier(body.keyId, 'keyId');
@@ -88,6 +101,8 @@ export function summarize(envelope) {
     site: body.site,
     sequence: body.sequence,
     keyId: body.keyId,
+    protocol: body.protocol,
+    protocolVersion: protocolVersionOf(body.protocol),
     capturedAt: body.capturedAt,
     readings: body.readings.length,
     digest: envelopeDigest(envelope),

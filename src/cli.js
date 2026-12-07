@@ -9,6 +9,7 @@ const MAX_INPUT_BYTES = 60 * 1024 * 1024;
 const operations = new Map([
   ['register-site', ['json', 'registerSite']],
   ['update-site', ['json', 'updateSite']],
+  ['enable-site-protocol', ['json', 'enableSiteProtocol']],
   ['register-device', ['json', 'registerDevice']],
   ['revoke-device', ['json', 'revokeDevice']],
   ['disable-site', ['json', 'disableSite']],
@@ -16,8 +17,10 @@ const operations = new Map([
   ['ingest-batch', ['json', 'ingestBatch']],
   ['register-subscription', ['json', 'registerSubscription']],
   ['change-scope', ['json', 'changeScope']],
+  ['change-capability', ['json', 'changeCapability']],
   ['deactivate-subscription', ['json', 'deactivateSubscription']],
   ['lease', ['json', 'lease']],
+  ['supplement', ['json', 'supplement']],
   ['ack', ['json', 'ack']],
   ['abandon', ['json', 'abandon']],
   ['attempts', ['optional-json', 'attempts']],
